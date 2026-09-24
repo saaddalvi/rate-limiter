@@ -1,26 +1,33 @@
 const express = require('express');
 const config = require('./config');
 const redis = require('./redisClient');
-const { checkNaive, checkAtomic } = require('./algorithms/fixedWindow');
+const fixedWindow = require('./algorithms/fixedWindow');
+const slidingWindowLog = require('./algorithms/slidingWindowLog');
+const tokenBucket = require('./algorithms/tokenBucket');
 
 const app = express();
 app.use(express.json());
 
-const MAX_REQUESTS = 10;
-const WINDOW_MS = 10_000;
-const NAIVE_MODE = process.env.NAIVE_MODE !== 'false'; // true unless explicitly disabled
+const NAIVE_MODE = process.env.NAIVE_MODE !== 'false';
+
+// Each algorithm gets its own limit shape -- counters use max/windowMs,
+// token bucket uses capacity/refillPerSec. Roughly equivalent generosity:
+// 10 requests per 10s ≈ capacity 10, refilling 1/sec.
+const ALGORITHM_CONFIG = {
+  'fixed-window': { impl: fixedWindow, opts: { max: 10, windowMs: 10_000 } },
+  'sliding-window-log': { impl: slidingWindowLog, opts: { max: 10, windowMs: 10_000 } },
+  'token-bucket': { impl: tokenBucket, opts: { capacity: 10, refillPerSec: 1 } },
+};
 
 app.post('/check', async (req, res) => {
-  const { user_id, resource = 'default' } = req.body;
+  const { user_id, resource = 'default', algorithm = 'fixed-window' } = req.body;
   if (!user_id) return res.status(400).json({ error: 'user_id is required' });
 
-  const check = NAIVE_MODE ? checkNaive : checkAtomic;
-  const result = await check(redis, {
-    userId: user_id,
-    resource,
-    max: MAX_REQUESTS,
-    windowMs: WINDOW_MS,
-  });
+  const entry = ALGORITHM_CONFIG[algorithm];
+  if (!entry) return res.status(400).json({ error: `unknown algorithm: ${algorithm}` });
+
+  const check = NAIVE_MODE ? entry.impl.checkNaive : entry.impl.checkAtomic;
+  const result = await check(redis, { userId: user_id, resource, ...entry.opts });
 
   if (!result.allowed) {
     return res.status(429).json({ allowed: false, retry_after: result.retryAfterMs });
