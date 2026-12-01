@@ -1,38 +1,52 @@
 const express = require('express');
 const config = require('./config');
 const redis = require('./redisClient');
-const fixedWindow = require('./algorithms/fixedWindow');
-const slidingWindowLog = require('./algorithms/slidingWindowLog');
-const tokenBucket = require('./algorithms/tokenBucket');
+const { rateLimiter } = require('./middleware/rateLimiter');
 
 const app = express();
+// Number of reverse proxies in front of the app. Controls whether req.ip comes
+// from X-Forwarded-For; leave at 0 when clients connect directly.
+app.set('trust proxy', config.trustProxy);
+// Shows which instance answered when several run behind a load balancer.
+app.use((req, res, next) => {
+  res.set('X-Instance-Id', config.instanceId);
+  next();
+});
 app.use(express.json());
+app.use(express.static('dashboard/dist'));
 
-const NAIVE_MODE = process.env.NAIVE_MODE !== 'false';
+app.get('/stats', async (req, res) => {
+  const algorithms = ['fixed-window', 'sliding-window-log', 'token-bucket'];
+  const stats = {};
 
-// Each algorithm gets its own limit shape -- counters use max/windowMs,
-// token bucket uses capacity/refillPerSec. Roughly equivalent generosity:
-// 10 requests per 10s ≈ capacity 10, refilling 1/sec.
-const ALGORITHM_CONFIG = {
-  'fixed-window': { impl: fixedWindow, opts: { max: 10, windowMs: 10_000 } },
-  'sliding-window-log': { impl: slidingWindowLog, opts: { max: 10, windowMs: 10_000 } },
-  'token-bucket': { impl: tokenBucket, opts: { capacity: 10, refillPerSec: 1 } },
-};
-
-app.post('/check', async (req, res) => {
-  const { user_id, resource = 'default', algorithm = 'fixed-window' } = req.body;
-  if (!user_id) return res.status(400).json({ error: 'user_id is required' });
-
-  const entry = ALGORITHM_CONFIG[algorithm];
-  if (!entry) return res.status(400).json({ error: `unknown algorithm: ${algorithm}` });
-
-  const check = NAIVE_MODE ? entry.impl.checkNaive : entry.impl.checkAtomic;
-  const result = await check(redis, { userId: user_id, resource, ...entry.opts });
-
-  if (!result.allowed) {
-    return res.status(429).json({ allowed: false, retry_after: result.retryAfterMs });
+  for (const algo of algorithms) {
+    const data = await redis.hgetall(`stats:${algo}`);
+    stats[algo] = {
+      allowed: parseInt(data.allowed || '0', 10),
+      blocked: parseInt(data.blocked || '0', 10),
+    };
   }
-  res.json({ allowed: true, remaining: result.remaining, retry_after: 0 });
+
+  const totalData = await redis.hgetall('stats:total');
+  stats.total = {
+    allowed: parseInt(totalData.allowed || '0', 10),
+    blocked: parseInt(totalData.blocked || '0', 10),
+  };
+
+  res.json(stats);
 });
 
-app.listen(config.port, () => console.log(`listening on http://localhost:${config.port}`));
+// Generic check endpoint -- other services can call this directly. The caller
+// chooses user_id, resource and algorithm, so only expose it to trusted services.
+app.post('/check', rateLimiter({ trustRequest: true }), (req, res) => {
+  res.json({ allowed: true, remaining: req.rateLimitResult.remaining, retry_after: 0 });
+});
+
+// Example: a route with its OWN limit, stricter than the default, using a
+// different algorithm entirely -- this is the "pluggable" requirement.
+app.get('/api/login', rateLimiter({ algorithm: 'token-bucket', capacity: 5, refillPerSec: 0.5 }), (req, res) => {
+  res.json({ data: 'logged in (example)', remaining: req.rateLimitResult.remaining });
+});
+
+const mode = config.naiveMode ? 'naive' : 'atomic';
+app.listen(config.port, () => console.log(`listening on http://localhost:${config.port} (${mode} mode)`));
